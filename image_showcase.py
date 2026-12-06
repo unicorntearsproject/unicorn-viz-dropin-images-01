@@ -24,7 +24,6 @@ import logging
 import math
 import threading
 from pathlib import Path
-from typing import NamedTuple
 
 import moderngl
 from PIL import Image, ImageOps
@@ -143,30 +142,11 @@ def scan_groups(root: Path) -> list[list[Path]]:
     return groups
 
 
-class _StylePreset(NamedTuple):
-    name: str
-    mix_shape: str
-    zoom_a: float
-    zoom_b: float
-    drift_a: float
-    drift_b: float
-    color_mix: float
-    palette_spin: float
-    vignette: float
-    grain: float
-
-
-_STYLE_PRESETS: list[_StylePreset] = [
-    _StylePreset('soft', 'smoothstep', 0.06, 0.06, 0.10, 1.40, 0.06, 0.05, 0.20, 0.00),
-    _StylePreset('pulse', 'smoothstep', 0.08, 0.05, 0.20, 1.60, 0.10, 0.08, 0.24, 0.02),
-    _StylePreset('drift', 'linear', 0.04, 0.08, 0.28, 1.05, 0.05, 0.03, 0.18, 0.01),
-    _StylePreset('flash', 'hard', 0.05, 0.10, 0.40, 1.85, 0.12, 0.10, 0.22, 0.03),
-    _StylePreset('cinema', 'smoothstep', 0.03, 0.04, 0.08, 1.10, 0.04, 0.02, 0.28, 0.04),
-    _StylePreset('halo', 'smoothstep', 0.07, 0.07, 0.50, 1.30, 0.09, 0.12, 0.25, 0.05),
-    _StylePreset('split', 'split', 0.06, 0.06, 0.65, 1.75, 0.08, 0.07, 0.21, 0.02),
-    _StylePreset('glow', 'noise', 0.05, 0.05, 0.18, 1.95, 0.10, 0.09, 0.23, 0.06),
-    _StylePreset('dream', 'smoothstep', 0.09, 0.09, 0.12, 1.25, 0.14, 0.14, 0.30, 0.05),
-    _StylePreset('nervous', 'noise', 0.10, 0.11, 0.55, 2.20, 0.16, 0.11, 0.27, 0.08),
+# The ten presentation styles; only the index reaches the shader (iStyle),
+# which holds each style's look itself.
+_STYLE_NAMES = [
+    'soft', 'pulse', 'drift', 'flash', 'cinema',
+    'halo', 'split', 'glow', 'dream', 'nervous',
 ]
 
 _VERT = """
@@ -314,7 +294,7 @@ class ImageShowcase(BaseEffect):
         self._mid = 0.0
         self._treble = 0.0
         self._style_index = 0
-        self._style_order: list[int] = list(range(len(_STYLE_PRESETS)))
+        self._style_order: list[int] = list(range(len(_STYLE_NAMES)))
         self._pending_key: str | None = None    # pack still decoding off-thread
         self._placeholder: moderngl.Texture | None = None
 
@@ -471,7 +451,7 @@ class ImageShowcase(BaseEffect):
     def _load_images(self) -> None:
         image_dir = self._resolve_image_dir(self.config)
         self._style_index = 0
-        self._style_order = [int(i) for i in self.rng.permutation(len(_STYLE_PRESETS))]
+        self._style_order = [int(i) for i in self.rng.permutation(len(_STYLE_NAMES))]
         key = _cache_key(image_dir)
         if key in _IMAGE_PACK_CACHE or key in _IMAGE_DECODED_CACHE:
             self._install_pack(image_dir)
@@ -573,7 +553,7 @@ class ImageShowcase(BaseEffect):
             self._advance_group()
             self._style_index = (self._style_index + 1) % len(self._style_order)
             if self._style_index == 0:
-                self._style_order = [int(i) for i in self.rng.permutation(len(_STYLE_PRESETS))]
+                self._style_order = [int(i) for i in self.rng.permutation(len(_STYLE_NAMES))]
         else:
             self._mix = phase
 
