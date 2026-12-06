@@ -8,18 +8,26 @@ Directory selection policy:
 - By default, images are loaded from `drop-ins/images-01/images/`.
 - If `[effects.ImageShowcase].image_dir` is set, that path is used instead.
 - The configured path is an override, not an additional search path.
+
+Loading: a background thread decodes the pack (``prefetch_async``, started by
+core at boot when ``preload_images`` is on, or by the first activation); the
+GL thread only uploads.  Until the pack is ready the effect draws black.  An
+empty folder is not cached, so images added to it show at the next
+activation.  A pack over the 128-image cap is filled from every folder in
+turn, so each folder group keeps some of its images.
 """
 from __future__ import annotations
 
-__version__ = '0.9.1'
+__version__ = '0.9.2'
 
 import logging
+import math
 import threading
 from pathlib import Path
 from typing import NamedTuple
 
 import moderngl
-from PIL import Image
+from PIL import Image, ImageOps
 
 from unicornviz.effects.base import BaseEffect, AudioData
 
@@ -32,31 +40,67 @@ _IMAGE_PACK_CACHE: dict[str, tuple[list[moderngl.Texture], list[tuple[int, int]]
 # Decoded bytes from background prefetch thread; consumed by _load_image_pack on GL thread
 _IMAGE_DECODED_CACHE: dict[str, list[tuple[bytes, tuple[int, int], str]]] = {}
 _IMAGE_PREFETCH_LOCK = threading.Lock()
+# Keys with a decode thread running, so a second prefetch_async() call does not
+# start a second thread for the same folder.  Guarded by _IMAGE_PREFETCH_LOCK.
+_IMAGE_PREFETCH_PENDING: set[str] = set()
 _IMAGE_EXTS = {'.png', '.jpg', '.jpeg', '.webp', '.bmp', '.tga'}
 # Safety caps: image_dir may point at an arbitrary user directory (a photo
 # library), and the pack cache is module-lifetime — without bounds that is
 # multi-GB RAM/VRAM growth. Oversized images are downscaled at decode.
 _MAX_PACK_IMAGES = 128
 _MAX_IMAGE_EDGE = 2048
+# The two Ken Burns motions (pan offset; zoom rate in rad/s at look 0 and its
+# change per unit of look; zoom phase offset), shared with video-clips-01's
+# shader.  An image keeps its motion for its whole time on screen: slot B's
+# when it fades in, still when it becomes slot A (audit 2026-11-27, P2-16: it
+# used to take slot A's motion at once, a visible jump at every slide).
+_MOTION_DRIFT = (0.1, 1.4)
+_MOTION_ZOOM_RATE = ((0.21, 0.03), (0.17, 0.02))
+_MOTION_ZOOM_OFFSET = (0.0, math.pi / 2.0)    # sin and cos, as before
+# Seconds for the style look (vignette strength, palette and zoom rates) to
+# settle on a new transition style, instead of stepping on the change frame.
+_LOOK_EASE_S = 1.0
 
 
-def _cap_files(files: 'list[Path]', image_dir: 'Path') -> 'list[Path]':
-    if len(files) > _MAX_PACK_IMAGES:
-        log.warning(
-            'ImageShowcase: %s has %d images — loading the first %d '
-            '(alphabetical); split into subdirectories for full coverage',
-            image_dir, len(files), _MAX_PACK_IMAGES,
-        )
-        return files[:_MAX_PACK_IMAGES]
-    return files
+def _cache_key(image_dir: Path) -> str:
+    return str(image_dir.resolve()) if image_dir.exists() else str(image_dir)
+
+
+def _pack_files(image_dir: Path) -> list[Path]:
+    """The files to load from *image_dir*, at most :data:`_MAX_PACK_IMAGES`.
+
+    Over the cap the pack is filled from every folder group in turn (see
+    :func:`scan_groups`), not alphabetically: each activation plays one
+    group, and the first 128 files of the tree used to leave later folders
+    with no images at all, so picking one showed a mix of other folders
+    (audit 2026-11-27, P2-12).
+    """
+    groups = scan_groups(image_dir)
+    total = sum(len(g) for g in groups)
+    if total <= _MAX_PACK_IMAGES:
+        return sorted(p for g in groups for p in g)
+    picked: list[Path] = []
+    depth = 0
+    while len(picked) < _MAX_PACK_IMAGES:
+        for g in groups:
+            if depth < len(g) and len(picked) < _MAX_PACK_IMAGES:
+                picked.append(g[depth])
+        depth += 1
+    log.warning(
+        'ImageShowcase: %s has %d images in %d folder(s); loading %d, shared '
+        'across the folders', image_dir, total, len(groups), _MAX_PACK_IMAGES,
+    )
+    return sorted(picked)
 
 
 def _image_edge_cap(cfg: 'dict | None') -> int:
-    """``[images] max_image_edge`` (pixels, 256..8192), default 2048.
+    """``[effects.ImageShowcase] max_image_edge`` (pixels, 256..8192), default 2048.
 
     Lower it on a VRAM-tight machine: every image in the pack is decoded
     and uploaded at up to this edge. Read at pack load, so a change lands
-    at the next launch (the pack cache is module-lifetime).
+    at the next launch (the pack cache is module-lifetime).  *cfg* is the
+    effect's own section, which is what core passes to ``prefetch_async``,
+    ``warm_cache`` and the effect (audit 2026-11-27, P2-17).
     """
     try:
         raw = int((cfg or {}).get('max_image_edge', _MAX_IMAGE_EDGE) or _MAX_IMAGE_EDGE)
@@ -66,8 +110,10 @@ def _image_edge_cap(cfg: 'dict | None') -> int:
 
 
 def _decode_capped(path: 'Path', edge: int = _MAX_IMAGE_EDGE) -> 'Image.Image':
-    """Decode one image, downscaled to the edge cap, GL-oriented."""
-    img = Image.open(path).convert('RGB')
+    """Decode one image upright (EXIF orientation applied), downscaled to the
+    edge cap, GL-oriented.  Phone and camera photos store portrait shots
+    sideways plus an orientation tag (audit 2026-11-27, P2-13)."""
+    img = ImageOps.exif_transpose(Image.open(path)).convert('RGB')
     if max(img.size) > edge:
         img.thumbnail((edge, edge))
     return img.transpose(Image.FLIP_TOP_BOTTOM)
@@ -141,12 +187,19 @@ uniform vec2 texASize;
 uniform vec2 texBSize;
 uniform vec2 iResolution;
 uniform float iTime;
-uniform float iBass;
 uniform float iMid;
-uniform float iTreble;
 uniform float iMix;
 uniform int iStyle;
 uniform float iZoom;
+// Per-slot Ken Burns pan offset and zoom, and the eased style look (palette
+// phase, vignette), all from the CPU so an image keeps its own motion when it
+// moves from slot B to slot A and a style change never steps the picture.
+uniform float iDriftA;
+uniform float iDriftB;
+uniform float iZoomA;
+uniform float iZoomB;
+uniform float iPalettePhase;
+uniform float iLook;
 in vec2 v_uv;
 out vec4 fragColor;
 
@@ -206,13 +259,9 @@ void main() {
     vec2 uv = v_uv;
     uv = (uv - 0.5) / max(iZoom, 0.01) + 0.5;
     float t = iTime;
-    float stylePhase = float(iStyle) / 10.0;
 
-    float zoomA = 1.0 + 0.04 * sin(t * (0.21 + stylePhase * 0.03)) + iBass * 0.04;
-    float zoomB = 1.0 + 0.04 * cos(t * (0.17 + stylePhase * 0.02)) + iTreble * 0.04;
-
-    vec3 a = sampleSlide(texA, uv, texASize, iResolution, t, 0.1, zoomA);
-    vec3 b = sampleSlide(texB, uv, texBSize, iResolution, t, 1.4, zoomB);
+    vec3 a = sampleSlide(texA, uv, texASize, iResolution, t, iDriftA, iZoomA);
+    vec3 b = sampleSlide(texB, uv, texBSize, iResolution, t, iDriftB, iZoomB);
 
     float wipe = smoothstep(0.0, 1.0, iMix);
     float noise = fract(sin(dot(uv * 200.0, vec2(12.9898, 78.233))) * 43758.5453);
@@ -220,10 +269,10 @@ void main() {
 
     vec3 col = mix(a, b, blend);
 
-    col = mix(col, col * palette(t * (0.05 + stylePhase * 0.03) + uv.y * 0.25), 0.06 + iMid * 0.07);
+    col = mix(col, col * palette(iPalettePhase + uv.y * 0.25), 0.06 + iMid * 0.07);
 
     vec2 p = uv * 2.0 - 1.0;
-    float vig = 1.0 - dot(p, p) * (0.16 + stylePhase * 0.08);
+    float vig = 1.0 - dot(p, p) * (0.16 + iLook * 0.08);
     col *= vig;
 
     fragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
@@ -266,15 +315,29 @@ class ImageShowcase(BaseEffect):
         self._treble = 0.0
         self._style_index = 0
         self._style_order: list[int] = list(range(len(_STYLE_PRESETS)))
+        self._pending_key: str | None = None    # pack still decoding off-thread
+        self._placeholder: moderngl.Texture | None = None
 
         self._load_images()
+
+        # Motion state, integrated per frame so neither a slide change nor a
+        # style change can step it.  Started where the old clock-derived
+        # formulas would have been at this (randomized) time.
+        self._look = self._style_order[self._style_index] / 10.0
+        self._motion_slot_a = 0      # which motion slot A's image has
+        self._zoom_phase = [
+            self.time * (rate + self._look * per_look) + offset
+            for (rate, per_look), offset in zip(_MOTION_ZOOM_RATE, _MOTION_ZOOM_OFFSET)]
+        self._palette_phase = self.time * (0.05 + self._look * 0.03)
 
     @classmethod
     def warm_cache(cls, ctx: moderngl.Context, cfg: dict) -> None:
         """Upload images to GPU.  If prefetch_async already decoded them, this
         only does texture uploads (fast).  Otherwise falls back to full load."""
         image_dir = cls._resolve_image_dir(cfg)
-        cls._load_image_pack(ctx, image_dir, _image_edge_cap(cfg))
+        _textures, _sizes, paths = cls._load_image_pack(ctx, image_dir, _image_edge_cap(cfg))
+        if paths == ['']:                 # empty folder: uncached placeholder
+            _textures[0].release()
 
     @classmethod
     def prefetch_async(cls, cfg: dict) -> None:
@@ -286,40 +349,38 @@ class ImageShowcase(BaseEffect):
         """
         image_dir = cls._resolve_image_dir(cfg)
         edge = _image_edge_cap(cfg)
-        cache_key = str(image_dir.resolve()) if image_dir.exists() else str(image_dir)
-        if cache_key in _IMAGE_PACK_CACHE or cache_key in _IMAGE_DECODED_CACHE:
-            return
+        cache_key = _cache_key(image_dir)
+        with _IMAGE_PREFETCH_LOCK:
+            if (cache_key in _IMAGE_PACK_CACHE or cache_key in _IMAGE_DECODED_CACHE
+                    or cache_key in _IMAGE_PREFETCH_PENDING):
+                return
+            _IMAGE_PREFETCH_PENDING.add(cache_key)
 
         def _decode() -> None:
-            exts = {'.png', '.jpg', '.jpeg', '.webp', '.bmp', '.tga'}
-            files: list[Path] = []
-            if image_dir.exists():
-                files = sorted(
-                    p for p in image_dir.rglob('*')
-                    if p.is_file() and p.suffix.lower() in exts
-                )
-            if not files:
-                return
-            files = _cap_files(files, image_dir)
-            decoded: list[tuple[bytes, tuple[int, int], str]] = []
-            for path in files:
-                try:
-                    img = _decode_capped(path, edge)
-                    decoded.append((img.tobytes(), img.size, str(path)))
-                except Exception as exc:
-                    log.warning('ImageShowcase prefetch: failed %s: %s', path, exc)
-            with _IMAGE_PREFETCH_LOCK:
-                if cache_key not in _IMAGE_DECODED_CACHE:
-                    _IMAGE_DECODED_CACHE[cache_key] = decoded
-            log.info('ImageShowcase: prefetched %d images from %s', len(decoded), image_dir)
+            try:
+                decoded: list[tuple[bytes, tuple[int, int], str]] = []
+                for path in _pack_files(image_dir):
+                    try:
+                        img = _decode_capped(path, edge)
+                        decoded.append((img.tobytes(), img.size, str(path)))
+                    except Exception as exc:
+                        log.warning('ImageShowcase prefetch: failed %s: %s', path, exc)
+                if not decoded:
+                    return        # nothing usable: the effect stays black
+                with _IMAGE_PREFETCH_LOCK:
+                    if cache_key not in _IMAGE_DECODED_CACHE:
+                        _IMAGE_DECODED_CACHE[cache_key] = decoded
+                log.info('ImageShowcase: prefetched %d images from %s', len(decoded), image_dir)
+            finally:
+                with _IMAGE_PREFETCH_LOCK:
+                    _IMAGE_PREFETCH_PENDING.discard(cache_key)
 
         threading.Thread(target=_decode, daemon=True, name='img-prefetch').start()
 
     @classmethod
     def prefetch_ready(cls, cfg: dict) -> bool:
         """Return True when prefetch has decoded bytes ready for GL upload."""
-        image_dir = cls._resolve_image_dir(cfg)
-        cache_key = str(image_dir.resolve()) if image_dir.exists() else str(image_dir)
+        cache_key = _cache_key(cls._resolve_image_dir(cfg))
         return cache_key in _IMAGE_DECODED_CACHE or cache_key in _IMAGE_PACK_CACHE
 
     @classmethod
@@ -336,7 +397,7 @@ class ImageShowcase(BaseEffect):
         image_dir: Path,
         edge: int = _MAX_IMAGE_EDGE,
     ) -> tuple[list[moderngl.Texture], list[tuple[int, int]], list[str]]:
-        cache_key = str(image_dir.resolve()) if image_dir.exists() else str(image_dir)
+        cache_key = _cache_key(image_dir)
         if cache_key in _IMAGE_PACK_CACHE:
             return _IMAGE_PACK_CACHE[cache_key]
 
@@ -366,27 +427,18 @@ class ImageShowcase(BaseEffect):
             # fall through to full load if uploads all failed
 
         # Slow path: decode and upload synchronously (sorted; per-instance rng
-        # handles group selection + shuffling).
-        files: list[Path] = []
-        if image_dir.exists():
-            files = sorted(
-                path for path in image_dir.rglob('*')
-                if path.is_file() and path.suffix.lower() in _IMAGE_EXTS
-            )
+        # handles group selection + shuffling).  Only warm_cache() gets here
+        # without a prefetch; an activation waits for prefetch_async instead.
+        files = _pack_files(image_dir)
 
         if not files:
             log.warning('ImageShowcase: no images found in %s', image_dir)
-            tex = ctx.texture((1, 1), 3, bytes([255, 0, 255]))
-            tex.filter = moderngl.LINEAR, moderngl.LINEAR
-            result = ([tex], [(1, 1)], [''])
-            _IMAGE_PACK_CACHE[cache_key] = result
-            return result
+            return cls._placeholder_pack(ctx)
 
         textures = []
         sizes = []
         paths = []
 
-        files = _cap_files(files, image_dir)
         for path in files:
             try:
                 img = _decode_capped(path, edge)
@@ -400,22 +452,56 @@ class ImageShowcase(BaseEffect):
                 log.warning('ImageShowcase: failed to load %s: %s', path, exc)
 
         if not textures:
-            tex = ctx.texture((1, 1), 3, bytes([255, 0, 255]))
-            tex.filter = moderngl.LINEAR, moderngl.LINEAR
-            textures = [tex]
-            sizes = [(1, 1)]
-            paths = ['']
+            return cls._placeholder_pack(ctx)
 
         _IMAGE_PACK_CACHE[cache_key] = (textures, sizes, paths)
         log.info('ImageShowcase: loaded %d images from %s', len(textures), image_dir)
         return textures, sizes, paths
 
+    @staticmethod
+    def _placeholder_pack(ctx: moderngl.Context):
+        """One black pixel, never cached: an empty folder draws black (it was
+        a full magenta screen) and is looked at again next activation, so
+        images added later show up (audit 2026-11-27, P2-15).  The caller
+        owns the texture."""
+        tex = ctx.texture((1, 1), 3, bytes(3))
+        tex.filter = moderngl.LINEAR, moderngl.LINEAR
+        return [tex], [(1, 1)], ['']
+
     def _load_images(self) -> None:
         image_dir = self._resolve_image_dir(self.config)
-        self._textures, self._sizes, self._paths = self._load_image_pack(
-            self.ctx, image_dir, _image_edge_cap(self.config))
         self._style_index = 0
         self._style_order = [int(i) for i in self.rng.permutation(len(_STYLE_PRESETS))]
+        key = _cache_key(image_dir)
+        if key in _IMAGE_PACK_CACHE or key in _IMAGE_DECODED_CACHE:
+            self._install_pack(image_dir)
+            return
+        # Nothing decoded yet (preload off, or activated before the boot
+        # prefetch finished): decode off the render thread and draw black
+        # until it lands.  Decoding here froze the picture for ~290 ms per
+        # 12-megapixel photo, ~37 s for a full pack (audit 2026-11-27, P2-14).
+        self.prefetch_async(self.config)
+        self._pending_key = key
+        self._use_placeholder()
+
+    def _use_placeholder(self) -> None:
+        if self._placeholder is None:
+            self._placeholder = self._placeholder_pack(self.ctx)[0][0]
+        self._textures, self._sizes, self._paths = [self._placeholder], [(1, 1)], ['']
+        self._group_order = [0]
+        self._order_pos = self._current = self._next = 0
+
+    def _install_pack(self, image_dir: Path) -> None:
+        """Take the (cached) pack for *image_dir* and pick this activation's group."""
+        textures, sizes, paths = self._load_image_pack(
+            self.ctx, image_dir, _image_edge_cap(self.config))
+        if paths == ['']:
+            if self._placeholder is not None:
+                self._placeholder.release()
+            self._placeholder = textures[0]
+            self._use_placeholder()
+            return
+        self._textures, self._sizes, self._paths = textures, sizes, paths
         self._set_group_order(image_dir)
 
     def _set_group_order(self, image_dir: Path) -> None:
@@ -427,14 +513,17 @@ class ImageShowcase(BaseEffect):
         """
         n = len(self._textures)
         indices = list(range(n))
-        groups = scan_groups(image_dir)
-        if groups and n > 0:
-            gi = int(self.rng.integers(len(groups)))
-            chosen = {str(p.resolve()) for p in groups[gi]}
-            picked = [i for i, p in enumerate(self._paths)
-                      if p and str(Path(p).resolve()) in chosen]
+        resolved = [str(Path(p).resolve()) if p else '' for p in self._paths]
+        # Only groups with images in the (capped) pack can be shown; a group
+        # with none used to fall back to "everything", a mix of folders.
+        candidates = []
+        for group in scan_groups(image_dir):
+            chosen = {str(p.resolve()) for p in group}
+            picked = [i for i, p in enumerate(resolved) if p and p in chosen]
             if picked:
-                indices = picked
+                candidates.append(picked)
+        if candidates:
+            indices = candidates[int(self.rng.integers(len(candidates)))]
         self._group_order = [int(i) for i in self.rng.permutation(indices)] if indices else [0]
         self._order_pos = 0
         self._current = self._group_order[0]
@@ -461,6 +550,12 @@ class ImageShowcase(BaseEffect):
         self._bass = audio.bass
         self._mid = audio.mid
         self._treble = audio.treble
+        self._advance_motion(dt)
+        if self._pending_key is not None and (
+                self._pending_key in _IMAGE_DECODED_CACHE
+                or self._pending_key in _IMAGE_PACK_CACHE):
+            self._pending_key = None
+            self._install_pack(self._resolve_image_dir(self.config))
 
         self._timer += dt * max(0.1, self.parameters['speed'])
         mix_time = max(1.0, self.parameters['mix_time'])
@@ -473,12 +568,23 @@ class ImageShowcase(BaseEffect):
         if phase >= 1.0:
             self._timer = 0.0
             self._mix = 0.0
+            # Slot B's image becomes slot A's and keeps its own motion.
+            self._motion_slot_a ^= 1
             self._advance_group()
             self._style_index = (self._style_index + 1) % len(self._style_order)
             if self._style_index == 0:
                 self._style_order = [int(i) for i in self.rng.permutation(len(_STYLE_PRESETS))]
         else:
             self._mix = phase
+
+    def _advance_motion(self, dt: float) -> None:
+        """Ease the style look toward the current style and integrate the
+        zoom and palette phases at the rates it implies."""
+        target = self._style_order[self._style_index] / 10.0
+        self._look += (target - self._look) * min(1.0, dt / _LOOK_EASE_S)
+        for k, (rate, per_look) in enumerate(_MOTION_ZOOM_RATE):
+            self._zoom_phase[k] += dt * (rate + self._look * per_look)
+        self._palette_phase += dt * (0.05 + self._look * 0.03)
 
     def render(self) -> None:
         tex_a = self._textures[self._current]
@@ -498,16 +604,27 @@ class ImageShowcase(BaseEffect):
         set_uniform('texBSize', tuple(float(v) for v in self._sizes[self._next]))
         set_uniform('iResolution', (float(self.width), float(self.height)))
         set_uniform('iTime', self.time)
-        set_uniform('iBass', self._bass)
         set_uniform('iMid', self._mid)
-        set_uniform('iTreble', self._treble)
         set_uniform('iMix', self._mix)
         set_uniform('iStyle', int(self._style_order[self._style_index]))
         set_uniform('iZoom', float(self.parameters['zoom']))
+        # Motion 0 zooms with the bass, motion 1 with the treble.
+        ma = self._motion_slot_a
+        mb = 1 - ma
+        audio_zoom = (self._bass, self._treble)
+        set_uniform('iDriftA', _MOTION_DRIFT[ma])
+        set_uniform('iDriftB', _MOTION_DRIFT[mb])
+        set_uniform('iZoomA', 1.0 + 0.04 * math.sin(self._zoom_phase[ma]) + audio_zoom[ma] * 0.04)
+        set_uniform('iZoomB', 1.0 + 0.04 * math.sin(self._zoom_phase[mb]) + audio_zoom[mb] * 0.04)
+        set_uniform('iPalettePhase', self._palette_phase)
+        set_uniform('iLook', self._look)
 
         self._vao.render(moderngl.TRIANGLE_STRIP)
 
     def destroy(self) -> None:
+        if self._placeholder is not None:
+            self._placeholder.release()
+            self._placeholder = None
         self._vao.release()
         self._vbo.release()
         self._prog.release()
