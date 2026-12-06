@@ -11,7 +11,7 @@ Directory selection policy:
 """
 from __future__ import annotations
 
-__version__ = '0.9.0'
+__version__ = '0.9.1'
 
 import logging
 import threading
@@ -237,6 +237,9 @@ class ImageShowcase(BaseEffect):
     NAME = 'Image Showcase'
     AUTHOR = 'unicorn-viz drop-in'
     TAGS = ['media', 'images', 'slideshow', 'chill', 'groovy', 'energetic', 'intense', 'hard']
+    # Motion is CPU-integrated: a speed change leaves self.time alone.
+    SPEED_TIME_BIAS = 1.0
+    SPEED_TIME_SCALE = 0.0
 
     def _init(self) -> None:
         self.parameters = {
