@@ -3,7 +3,7 @@
 **Version 0.9.2**
 
 
-A drop-in effect for [unicorn-viz](https://github.com/iDoMeteor/unicorn-viz).
+A drop-in effect for [unicorn-viz](https://github.com/unicorntearsproject/unicorn-viz).
 
 ## Description
 
